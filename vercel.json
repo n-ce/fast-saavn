@@ -16,7 +16,7 @@
       "headers": [
         {
           "key": "Access-Control-Allow-Origin",
-          "value": "*"
+          "value": "https://ytify.pp.ua"
         },
         {
           "key": "Access-Control-Allow-Headers",
