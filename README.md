@@ -27,7 +27,7 @@ Send a `GET` request to the root endpoint with the following query parameters:
 
 ### Example Request
 ```bash
-curl "https://fast-saavn.vercel.app/?title=Blinding+Lights&artist=The+Weeknd&duration=3:20"
+curl "https://saavn.vercel.app/?title=Blinding+Lights&artist=The+Weeknd&duration=3:20"
 ```
 
 ### Response
