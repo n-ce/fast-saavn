@@ -7,6 +7,12 @@
 //
 // Zero external dependencies. Compatible with Bun testing & Cloudflare Workers.
 
+import {
+  fetchAlbum,
+  fetchPlaylist,
+  type RawTrack,
+} from "../scripts/innertube";
+
 interface D1PreparedStatement {
   bind(...values: unknown[]): D1PreparedStatement;
   first<T = Record<string, unknown>>(): Promise<T | null>;
@@ -232,25 +238,135 @@ async function ensureAlbumSaavnMapped(
   };
 }
 
+async function ingestAlbumOnMiss(
+  env: Env,
+  albumId: string,
+): Promise<{ album: AlbumRow; songs: SongRow[] } | null> {
+  if (!albumId.startsWith("MPREb_")) return null;
+
+  const fetched = await fetchAlbum(albumId);
+  if (!fetched) return null;
+
+  let atvTracks: RawTrack[] = fetched.contentTracks;
+  if (fetched.olakId) {
+    try {
+      const pl = await fetchPlaylist(fetched.olakId);
+      if (pl.tracks.length > 0) atvTracks = pl.tracks;
+    } catch {
+      // Fallback to album.contents if OLAK playlist fetch fails
+    }
+  }
+
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO albums (id, olak_id, name, author, author_id, year, img)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      fetched.id,
+      fetched.olakId || null,
+      fetched.name,
+      fetched.author || "",
+      fetched.authorId || null,
+      fetched.year || null,
+      fetched.img || null,
+    ),
+  ];
+
+  const songs: SongRow[] = [];
+  atvTracks.forEach((t, pos) => {
+    const author = t.author || fetched.author || null;
+    const authorId = t.authorId || fetched.authorId || null;
+    stmts.push(
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO songs (id, album_id, pos, title, author, author_id, duration)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        t.id,
+        fetched.id,
+        pos,
+        t.title,
+        author,
+        authorId,
+        t.durationSec ?? null,
+      ),
+    );
+    songs.push({
+      id: t.id,
+      album_id: fetched.id,
+      pos,
+      title: t.title,
+      author,
+      author_id: authorId,
+      duration: t.durationSec ?? null,
+      saavn_id: null,
+      media_stem: null,
+      flags: 0,
+    });
+  });
+
+  // Store deterministic OMV -> (album_id, pos) bridges discovered during fetch
+  const pairLen = Math.min(fetched.contentTracks.length, atvTracks.length);
+  for (let i = 0; i < pairLen; i++) {
+    const raw = fetched.contentTracks[i];
+    const atv = atvTracks[i];
+    if (raw.id !== atv.id) {
+      stmts.push(
+        env.DB.prepare(
+          "INSERT OR IGNORE INTO omv_map (omv_id, album_id, pos) VALUES (?, ?, ?)",
+        ).bind(raw.id, fetched.id, i),
+      );
+    }
+  }
+
+  await env.DB.batch(stmts);
+
+  return {
+    album: {
+      id: fetched.id,
+      olak_id: fetched.olakId || null,
+      name: fetched.name,
+      author: fetched.author || "",
+      author_id: fetched.authorId || null,
+      year: fetched.year || null,
+      release_date: null,
+      img: fetched.img || null,
+      saavn_album_id: null,
+      lang: null,
+      label: null,
+      explicit: 0,
+      saavn_img: null,
+      saavn_checked_at: null,
+    },
+    songs,
+  };
+}
+
 async function handleAlbumLookup(env: Env, albumId: string): Promise<Response> {
-  const album = await env.DB.prepare("SELECT * FROM albums WHERE id = ? OR olak_id = ?")
+  let album = await env.DB.prepare("SELECT * FROM albums WHERE id = ? OR olak_id = ?")
     .bind(albumId, albumId)
     .first<AlbumRow>();
 
+  let songs: SongRow[];
   if (!album) {
-    return json(env, { error: "Album not found" }, 404);
+    const created = await ingestAlbumOnMiss(env, albumId);
+    if (!created) {
+      return json(env, { error: "Album not found" }, 404);
+    }
+    album = created.album;
+    songs = created.songs;
+  } else {
+    const songsRes = await env.DB.prepare(
+      "SELECT * FROM songs WHERE album_id = ? ORDER BY pos ASC",
+    )
+      .bind(album.id)
+      .all<SongRow>();
+    songs = songsRes.results || [];
   }
-
-  const songsRes = await env.DB.prepare(
-    "SELECT * FROM songs WHERE album_id = ? ORDER BY pos ASC",
-  )
-    .bind(album.id)
-    .all<SongRow>();
 
   const { album: finalAlbum, songs: finalSongs } = await ensureAlbumSaavnMapped(
     env,
     album,
-    songsRes.results || [],
+    songs,
   );
 
   return json(env, formatAlbumPayload(finalAlbum, finalSongs), 200, CACHE_CONTROL);

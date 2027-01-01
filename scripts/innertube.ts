@@ -115,7 +115,7 @@ async function browse(
       return await res.json();
     } catch (err) {
       if (attempt === retries) throw err;
-      await Bun.sleep(800 * attempt);
+      await new Promise((r) => setTimeout(r, 800 * attempt));
     }
   }
 }
