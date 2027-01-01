@@ -313,7 +313,7 @@ async function handleTrackLookup(env: Env, ytId: string): Promise<Response> {
     payload.au = song.author || album.author;
     payload.ai = song.author_id || album.author_id || undefined;
     payload.an = album.name;
-    payload.d = album.release_date || album.year || undefined;
+    payload.rd = album.release_date || album.year || undefined;
     if (album.img) payload.im = album.img;
     if (album.saavn_img) payload.si = album.saavn_img;
   }
