@@ -5,14 +5,6 @@ on:
     - cron: "0 3 * * *" # Daily 03:00 UTC (tracks D1's daily 100k row-write reset)
   workflow_dispatch:
     inputs:
-      max_playlists:
-        description: "Max new RDCLAK5uy_ playlists to fetch this run"
-        default: "500"
-        required: false
-      max_albums:
-        description: "Max new MPREb_ albums to fetch this run"
-        default: "4000"
-        required: false
       max_writes:
         description: "Hard D1 row-write safety cap (free tier = 100k/day)"
         default: "65000"
@@ -56,10 +48,9 @@ jobs:
         run: |
           bun scripts/harvest.ts \
             --out=out \
-            --max-playlists=${{ inputs.max_playlists || '500' }} \
-            --max-albums=${{ inputs.max_albums || '4000' }} \
             --max-writes=${{ inputs.max_writes || '65000' }} \
-            --concurrency=6
+            --concurrency=6 \
+            --max-minutes=30
 
       # 3. Push delta rows to Cloudflare D1 FIRST (so release only advances if D1 matches — safe with INSERT OR IGNORE)
       - name: Push delta to Cloudflare D1

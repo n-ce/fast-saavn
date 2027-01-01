@@ -1,8 +1,8 @@
 // Incremental MGR harvester for JSYTM with persistent frontier queue & D1 write-quota cap.
-// Usage: bun scripts/harvest.ts [--out=out] [--max-playlists=500] [--max-albums=4000] [--max-writes=65000] [--concurrency=6]
+// Usage: bun scripts/harvest.ts [--out=out] [--max-writes=65000] [--concurrency=6] [--max-minutes=30]
 //
 // Reads previous snapshot from <out>/ if present, resumes queued playlists/albums from queue.json,
-// skips any ID already indexed, and stops cleanly before exceeding --max-writes D1 rows.
+// skips any ID already indexed, and stops cleanly at --max-writes D1 rows (or --max-minutes runtime).
 // Writes:
 //   <out>/mpreb/<00..ff>.json      canonical albums (with olak ref & inline track IDs)
 //   <out>/olak5uy/<00..ff>.json    pure ATV tracklists
@@ -69,10 +69,11 @@ function argVal(name: string, fallback: string): string {
 }
 
 const OUT_DIR = argVal("out", "out");
-const MAX_PLAYLISTS = Number(argVal("max-playlists", "500"));
-const MAX_ALBUMS = Number(argVal("max-albums", "4000"));
 const MAX_WRITES = Number(argVal("max-writes", "65000")); // Safe margin under D1's 100k/day free limit
+const MAX_MINUTES = Number(argVal("max-minutes", "30")); // Leave buffer to push D1 & upload assets
 const CONCURRENCY = Math.max(1, Number(argVal("concurrency", "6")));
+const DEADLINE_MS = Date.now() + MAX_MINUTES * 60_000;
+const hasTime = () => Date.now() < DEADLINE_MS;
 
 function loadShards<T>(subdir: string): Record<string, T> {
   const dir = join(OUT_DIR, subdir);
@@ -207,16 +208,18 @@ async function main() {
     }
   });
 
-  // 3. Crawl unseen RDCLAK5uy_ playlists (bounded by MAX_PLAYLISTS)
+  // 3. Crawl unseen RDCLAK5uy_ playlists until we have plenty of albums queued or time budget runs low
+  //    (Playlists themselves don't write to D1 — we keep scanning until albumQueue can fill MAX_WRITES)
   const playlistQueue = [...playlistSet];
   const queuedPlaylists = new Set(playlistQueue);
   let fetchedPlaylists = 0;
 
-  while (playlistQueue.length > 0 && fetchedPlaylists < MAX_PLAYLISTS) {
-    const batch = playlistQueue.splice(
-      0,
-      Math.min(CONCURRENCY, MAX_PLAYLISTS - fetchedPlaylists),
-    );
+  while (
+    playlistQueue.length > 0 &&
+    albumSet.size < Math.ceil(MAX_WRITES / 15) &&
+    hasTime()
+  ) {
+    const batch = playlistQueue.splice(0, CONCURRENCY);
     await mapPool(batch, CONCURRENCY, async (pid) => {
       try {
         const pl = await fetchPlaylist(pid);
@@ -272,7 +275,7 @@ async function main() {
     `[harvest] Fetched ${fetchedPlaylists} new playlists (remaining pl backlog: ${playlistQueue.length}); album backlog: ${albumSet.size}`,
   );
 
-  // 4. Fetch unseen MPREb_ albums + OLAK5uy_ pure ATV lists until MAX_ALBUMS or MAX_WRITES
+  // 4. Fetch unseen MPREb_ albums + OLAK5uy_ pure ATV lists until MAX_WRITES (or runtime buffer)
   const albumQueue = [...albumSet];
   let fetchedAlbums = 0;
   let newOmvLinks = 0;
@@ -280,8 +283,8 @@ async function main() {
 
   while (
     albumQueue.length > 0 &&
-    fetchedAlbums < MAX_ALBUMS &&
-    totalDeltaWrites() < MAX_WRITES
+    totalDeltaWrites() < MAX_WRITES &&
+    hasTime()
   ) {
     // Keep batch tight near the write cap so we don't overshoot significantly
     const remainingBudget = MAX_WRITES - totalDeltaWrites();
@@ -291,7 +294,6 @@ async function main() {
     }
     const batchSize = Math.min(
       CONCURRENCY,
-      MAX_ALBUMS - fetchedAlbums,
       Math.max(1, Math.floor(remainingBudget / 25)),
     );
     const batch = albumQueue.splice(0, batchSize);
