@@ -11,7 +11,7 @@ ALLOWED_ORIGIN = "https://ytify.pp.ua"
 [[d1_databases]]
 binding = "DB"
 database_name = "jsytm-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "d8c9b4ab-4d4e-4d87-88af-d1fbe71662f5"
 
 # Set secrets with:
 #   bunx wrangler secret put FAST_SAAVN_SECRET
