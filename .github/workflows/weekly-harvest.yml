@@ -1,17 +1,21 @@
-name: Weekly MGR Harvest
+name: Daily MGR Harvest
 
 on:
   schedule:
-    - cron: "0 3 * * 0" # Sundays 03:00 UTC
+    - cron: "0 3 * * *" # Daily 03:00 UTC (tracks D1's daily 100k row-write reset)
   workflow_dispatch:
     inputs:
       max_playlists:
         description: "Max new RDCLAK5uy_ playlists to fetch this run"
-        default: "250"
+        default: "500"
         required: false
       max_albums:
         description: "Max new MPREb_ albums to fetch this run"
-        default: "400"
+        default: "4000"
+        required: false
+      max_writes:
+        description: "Hard D1 row-write safety cap (free tier = 100k/day)"
+        default: "65000"
         required: false
 
 permissions:
@@ -26,7 +30,7 @@ concurrency:
 jobs:
   harvest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -34,29 +38,38 @@ jobs:
         with:
           bun-version: latest
 
-      # 1. Restore previous snapshot from rolling release asset (data-latest)
+      # 1. Restore previous snapshot + persistent backlog queue from rolling release (data-latest)
       - name: Restore previous snapshot
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p out
-          if gh release download data-latest --dir out --pattern "shards.tar.gz" --pattern "songs.json" --pattern "videos.json" --clobber 2>/dev/null; then
+          if gh release download data-latest --dir out --pattern "shards.tar.gz" --pattern "songs.json" --pattern "videos.json" --pattern "queue.json" --clobber 2>/dev/null; then
             if [ -f out/shards.tar.gz ]; then
               tar -xzf out/shards.tar.gz -C out
               rm -f out/shards.tar.gz
             fi
           fi
 
-      # 2. Run incremental MGR harvest + OMV->ATV purification
+      # 2. Run incremental MGR harvest + OMV->ATV purification up to D1 write cap
       - name: Run harvest
         run: |
           bun scripts/harvest.ts \
             --out=out \
-            --max-playlists=${{ inputs.max_playlists || '250' }} \
-            --max-albums=${{ inputs.max_albums || '400' }} \
-            --concurrency=4
+            --max-playlists=${{ inputs.max_playlists || '500' }} \
+            --max-albums=${{ inputs.max_albums || '4000' }} \
+            --max-writes=${{ inputs.max_writes || '65000' }} \
+            --concurrency=6
 
-      # 3. Publish sharded static datasets to GitHub Pages (zero git bloat)
+      # 3. Push delta rows to Cloudflare D1 FIRST (so release only advances if D1 matches — safe with INSERT OR IGNORE)
+      - name: Push delta to Cloudflare D1
+        env:
+          CF_INGEST_URL: ${{ secrets.CF_INGEST_URL }}
+          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
+          MAX_D1_WRITES: "70000"
+        run: bun scripts/push-d1.ts out
+
+      # 4. Publish sharded static datasets to GitHub Pages (zero git bloat)
       - name: Prepare Pages directory
         run: |
           mkdir -p pages
@@ -70,20 +83,13 @@ jobs:
       - name: Deploy to GitHub Pages
         uses: actions/deploy-pages@v4
 
-      # 4. Pack shards + publish rolling Release assets for next week's incremental run
+      # 5. Pack shards + persistent queue + publish rolling Release assets for tomorrow's run
       - name: Publish rolling release assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tar -czf out/shards.tar.gz -C out mpreb olak5uy rdclak5uy omv_map
           if ! gh release view data-latest >/dev/null 2>&1; then
-            gh release create data-latest --title "JSYTM Dataset (Latest)" --notes "Auto-generated weekly MGR snapshot (shards served via GitHub Pages)."
+            gh release create data-latest --title "JSYTM Dataset (Latest)" --notes "Auto-generated daily MGR snapshot (shards served via GitHub Pages)."
           fi
-          gh release upload data-latest out/shards.tar.gz out/songs.json out/videos.json out/delta.json out/state.json --clobber
-
-      # 5. Push only new delta rows to Cloudflare D1 (skipped if CF_INGEST_URL secret isn't set)
-      - name: Push delta to Cloudflare D1
-        env:
-          CF_INGEST_URL: ${{ secrets.CF_INGEST_URL }}
-          INGEST_SECRET: ${{ secrets.INGEST_SECRET }}
-        run: bun scripts/push-d1.ts out
+          gh release upload data-latest out/shards.tar.gz out/queue.json out/songs.json out/videos.json out/delta.json out/state.json --clobber
