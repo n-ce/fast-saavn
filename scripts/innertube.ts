@@ -150,32 +150,176 @@ export async function fetchMoodsAndGenres(): Promise<CategoryChip[]> {
   return chips;
 }
 
-export async function fetchCategoryPlaylistIds(params: string): Promise<string[]> {
+export interface MgrShelfItem {
+  t: "p" | "a" | "s" | "v"; // p=RDCLAK5uy_ playlist, a=MPREb_ album, s=ATV song, v=OMV/video
+  id: string;
+  n: string;
+  au?: string;
+  im?: string;
+}
+
+export interface MgrShelf {
+  n: string;
+  items: MgrShelfItem[];
+  sub?: Array<{ n: string; items: MgrShelfItem[] }>; // Layer 3 sub-shelves (Spotlight, Featured playlists — never Community)
+}
+
+export interface MgrCategoryData {
+  type: "mood" | "genre";
+  slug: string;
+  title: string;
+  shelves: MgrShelf[];
+}
+
+function parseCategorySections(sections: any[]): {
+  shelves: Array<{
+    shelf: MgrShelf;
+    moreParams?: string;
+  }>;
+} {
+  const out: Array<{ shelf: MgrShelf; moreParams?: string }> = [];
+  for (const sec of sections) {
+    const shelfRenderer = sec?.musicCarouselShelfRenderer || sec?.gridRenderer;
+    if (!shelfRenderer) continue;
+
+    const shelfTitle: string =
+      shelfRenderer?.header?.musicCarouselShelfBasicHeaderRenderer?.title?.runs
+        ?.map((r: any) => r.text)
+        .join("")
+        .trim() ||
+      shelfRenderer?.header?.gridHeaderRenderer?.title?.runs
+        ?.map((r: any) => r.text)
+        .join("")
+        .trim() ||
+      "";
+
+    // Strictly skip Community playlists shelves
+    if (/community/i.test(shelfTitle)) continue;
+
+    const moreEp =
+      shelfRenderer?.header?.musicCarouselShelfBasicHeaderRenderer
+        ?.moreContentButton?.buttonRenderer?.navigationEndpoint?.browseEndpoint;
+    const moreParams: string | undefined =
+      moreEp?.browseId === "FEmusic_moods_and_genres_category" && moreEp?.params
+        ? moreEp.params
+        : undefined;
+
+    const rawItems = shelfRenderer.contents || shelfRenderer.items || [];
+    const items: MgrShelfItem[] = [];
+
+    for (const item of rawItems) {
+      // Case 1: Two-row card (playlists, albums, singles, music videos)
+      const r = item.musicTwoRowItemRenderer;
+      if (r) {
+        const title =
+          r.title?.runs?.map((x: any) => x.text).join("").trim() || "";
+        if (!title) continue;
+        const thumbs =
+          r.thumbnailRenderer?.musicThumbnailRenderer?.thumbnail?.thumbnails ||
+          [];
+        const im = extractThumbnailId(thumbs[thumbs.length - 1]?.url);
+        const browseId: string =
+          r.navigationEndpoint?.browseEndpoint?.browseId ||
+          r.title?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
+          "";
+        const watchPid: string =
+          r.navigationEndpoint?.watchPlaylistEndpoint?.playlistId || "";
+        const watchVid: string =
+          r.navigationEndpoint?.watchEndpoint?.videoId || "";
+        const mvType: string =
+          r.navigationEndpoint?.watchEndpoint
+            ?.watchEndpointMusicSupportedConfigs?.watchEndpointMusicConfig
+            ?.musicVideoType || "";
+        const au = r.subtitle?.runs
+          ?.map((x: any) => x.text)
+          .join("")
+          .trim();
+
+        const pid = watchPid || browseId.replace(/^VL/, "");
+        // Strictly ignore community playlists (PL...) — keep only official RDCLAK5uy_
+        if (pid.startsWith("RDCLAK5uy_")) {
+          items.push({ t: "p", id: pid, n: title, im });
+        } else if (browseId.startsWith("MPREb_")) {
+          items.push({ t: "a", id: browseId, n: title, au: au || undefined, im });
+        } else if (watchVid && watchVid.length === 11) {
+          const isAtv = mvType.includes("ATV");
+          items.push({
+            t: isAtv ? "s" : "v",
+            id: watchVid,
+            n: title,
+            au: au || undefined,
+            im,
+          });
+        }
+        continue;
+      }
+
+      // Case 2: Responsive list row (songs / videos inside genre shelves)
+      const parsed = parseListItem(item.musicResponsiveListItemRenderer);
+      if (parsed) {
+        items.push({
+          t: parsed.isAtv ? "s" : "v",
+          id: parsed.id,
+          n: parsed.title,
+          au: parsed.author || undefined,
+        });
+      }
+    }
+
+    if (items.length > 0) {
+      out.push({ shelf: { n: shelfTitle || "Featured", items }, moreParams });
+    }
+  }
+  return { shelves: out };
+}
+
+export async function fetchCategory(chip: CategoryChip): Promise<MgrCategoryData> {
   const data = await browse(
-    { browseId: "FEmusic_moods_and_genres_category", params },
+    { browseId: "FEmusic_moods_and_genres_category", params: chip.params },
     "https://music.youtube.com/moods_and_genres",
   );
   const sections =
     data?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]?.tabRenderer
       ?.content?.sectionListRenderer?.contents || [];
 
+  const parsed = parseCategorySections(sections);
+  const shelves: MgrShelf[] = [];
+
+  for (const { shelf, moreParams } of parsed.shelves) {
+    // Expand Layer 3 "More" shelves on moods (Spotlight & Featured playlists only; Community skipped)
+    if (chip.type === "mood" && moreParams) {
+      try {
+        const l3Data = await browse(
+          { browseId: "FEmusic_moods_and_genres_category", params: moreParams },
+          "https://music.youtube.com/moods_and_genres",
+        );
+        const l3Sections =
+          l3Data?.contents?.singleColumnBrowseResultsRenderer?.tabs?.[0]
+            ?.tabRenderer?.content?.sectionListRenderer?.contents || [];
+        const sub = parseCategorySections(l3Sections).shelves.map(
+          (x) => ({ n: x.shelf.n, items: x.shelf.items }),
+        );
+        if (sub.length > 0) {
+          // Deduplicate Layer 2 inline items that also appear inside sub-shelves
+          shelf.sub = sub;
+          shelf.items = [];
+        }
+      } catch {
+        // Keep Layer 2 items on transient error
+      }
+    }
+    shelves.push(shelf);
+  }
+
+  return { type: chip.type, slug: chip.slug, title: chip.title, shelves };
+}
+
+export async function fetchCategoryPlaylistIds(params: string): Promise<string[]> {
+  const cat = await fetchCategory({ type: "mood", slug: "", title: "", params });
   const ids = new Set<string>();
-  for (const sec of sections) {
-    const items =
-      sec?.musicCarouselShelfRenderer?.contents ||
-      sec?.gridRenderer?.items ||
-      [];
-    for (const item of items) {
-      const r = item.musicTwoRowItemRenderer;
-      if (!r) continue;
-      const browseId: string =
-        r.navigationEndpoint?.browseEndpoint?.browseId ||
-        r.title?.runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ||
-        "";
-      const watchPid: string =
-        r.navigationEndpoint?.watchPlaylistEndpoint?.playlistId || "";
-      const pid = watchPid || browseId.replace(/^VL/, "");
-      if (pid.startsWith("RDCLAK5uy_")) ids.add(pid);
+  for (const s of cat.shelves) {
+    for (const item of s.items) {
+      if (item.t === "p") ids.add(item.id);
     }
   }
   return [...ids];

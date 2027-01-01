@@ -24,7 +24,7 @@ import {
 import { join } from "node:path";
 import {
   fetchAlbum,
-  fetchCategoryPlaylistIds,
+  fetchCategory,
   fetchMoodsAndGenres,
   fetchPlaylist,
   shardHex,
@@ -189,24 +189,51 @@ async function main() {
   );
 
   const chips = await fetchMoodsAndGenres();
-  console.log(`[harvest] Found ${chips.length} MGR mood/genre chips`);
+  console.log(`[harvest] Layer 1: found ${chips.length} MGR mood/genre chips`);
+
+  // Layer 1 + Layer 2: always write compact mgr/index.json + mgr/<slug>.json first
+  const mgrDir = join(OUT_DIR, "mgr");
+  mkdirSync(mgrDir, { recursive: true });
+  const mgrIndex = {
+    updatedAt: new Date().toISOString(),
+    moods: chips
+      .filter((c) => c.type === "mood")
+      .map((c) => ({ slug: c.slug, title: c.title })),
+    genres: chips
+      .filter((c) => c.type === "genre")
+      .map((c) => ({ slug: c.slug, title: c.title })),
+  };
+  writeFileSync(join(mgrDir, "index.json"), JSON.stringify(mgrIndex));
 
   await mapPool(chips, CONCURRENCY, async (chip) => {
     try {
-      const pids = await fetchCategoryPlaylistIds(chip.params);
-      for (const pid of pids) {
-        let tags = playlistTags.get(pid);
-        if (!tags) {
-          tags = new Set();
-          playlistTags.set(pid, tags);
+      const cat = await fetchCategory(chip);
+      writeFileSync(join(mgrDir, `${chip.slug}.json`), JSON.stringify(cat));
+
+      for (const shelf of cat.shelves) {
+        const allItems = [
+          ...shelf.items,
+          ...(shelf.sub?.flatMap((s) => s.items) || []),
+        ];
+        for (const item of allItems) {
+          if (item.t === "p") {
+            let tags = playlistTags.get(item.id);
+            if (!tags) {
+              tags = new Set();
+              playlistTags.set(item.id, tags);
+            }
+            tags.add(`${chip.type}:${chip.slug}`);
+            if (!(item.id in rdclak5uy)) playlistSet.add(item.id);
+          } else if (item.t === "a") {
+            if (!(item.id in mpreb)) albumSet.add(item.id);
+          }
         }
-        tags.add(`${chip.type}:${chip.slug}`);
-        if (!(pid in rdclak5uy)) playlistSet.add(pid);
       }
     } catch (err) {
       console.warn(`[harvest] Failed category ${chip.slug}:`, err);
     }
   });
+  console.log(`[harvest] Layer 2: wrote ${chips.length} mgr/*.json shelf manifests`);
 
   // 3. Crawl unseen RDCLAK5uy_ playlists until we have plenty of albums queued or time budget runs low
   //    (Playlists themselves don't write to D1 — we keep scanning until albumQueue can fill MAX_WRITES)

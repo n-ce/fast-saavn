@@ -60,11 +60,11 @@ jobs:
           MAX_D1_WRITES: "70000"
         run: bun scripts/push-d1.ts out
 
-      # 4. Publish sharded static datasets to GitHub Pages (zero git bloat)
+      # 4. Publish MGR manifest (Layer 1 + 2) & sharded datasets to GitHub Pages (zero git bloat)
       - name: Prepare Pages directory
         run: |
           mkdir -p pages
-          cp -r out/mpreb out/olak5uy out/rdclak5uy out/omv_map out/state.json pages/
+          cp -r out/mgr out/mpreb out/olak5uy out/rdclak5uy out/omv_map out/state.json pages/
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
