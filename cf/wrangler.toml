@@ -1,0 +1,18 @@
+name = "jsytm-cf"
+main = "worker.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+SAAVN_MAP_URL = "https://fast-saavn-one.vercel.app"
+ALLOWED_ORIGIN = "https://ytify.pp.ua"
+
+# Create with: bunx wrangler d1 create jsytm-db
+# Apply schema with: bunx wrangler d1 execute jsytm-db --file=./schema.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "jsytm-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Set secrets with:
+#   bunx wrangler secret put FAST_SAAVN_SECRET
+#   bunx wrangler secret put INGEST_SECRET
